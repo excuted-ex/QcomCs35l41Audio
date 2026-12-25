@@ -852,6 +852,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             if (rt->transport.pcm_quiesce) \
                 (void)rt->transport.pcm_quiesce(rt->transport_ctx, true, true); \
             (void)teardown_voice_graphs(rt); \
+            (void)ensure_amp_dai_mode(rt, QCOM_CS35L41_DAI_I2S_16BIT_48K); \
             rt->voice_phase = VOICE_PHASE_IDLE; \
             rt->voice_mic_muted = false; \
             qcom_voice_ringback_reset(&rt->ringback); \
