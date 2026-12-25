@@ -12,7 +12,7 @@
  *  - VOICE_PHASE_LOCAL_RINGBACK receiver auto-enable even when ioa2->receiver_running == 0
  *  - WCD9385 mic_set_path auto-enable/mute even when ioa2->mic_running == 0
  *  - Stale baseband event immunity & burst early_media(false)+call_grant coalescing
- *  - Live mid-call handset <-> speakerphone switching without dropping VCPM voice graphs
+ *  - Mid-call handset <-> speakerphone switching by rebuilding the complete ACDB route graph pair
  *  - Real pthread multi-threaded stress test of lock-protected command queue (single-owner HW invariant)
  *  - Local 48 kHz 450 Hz ringback tone cadence, amplitude bounds, and __udivti3 math
  */
@@ -158,6 +158,14 @@ typedef struct {
     unsigned quiesce_calls;
     bool last_quiesce_play;
     bool last_quiesce_cap;
+    unsigned graph_open_calls;
+    unsigned graph_cal_calls;
+    unsigned graph_close_calls;
+    uint32_t graph_open_last;
+    uint32_t graph_cal_last;
+    uint32_t graph_close_last;
+    uint32_t graph_events[2048];
+    unsigned graph_event_count;
     unsigned lock_calls;
     unsigned unlock_calls;
     bool lock_held;
@@ -237,6 +245,60 @@ static int mock_pcm_quiesce(void *ctx, bool stop_play, bool stop_cap) {
     t->last_quiesce_play = stop_play;
     t->last_quiesce_cap = stop_cap;
     return 0;
+}
+
+static void mock_graph_event(MockTransport *t, uint32_t kind, uint32_t graph) {
+    t->graph_events[t->graph_event_count++ % 2048u] = (kind << 4) | graph;
+}
+
+static int mock_voice_graph_open(void *ctx, uint32_t token, uint32_t graph) {
+    MockTransport *t = (MockTransport *)ctx;
+    if (t->check_owner_thread) {
+        assert(pthread_equal(pthread_self(), t->owner_thread));
+    }
+    assert(token != 0u && graph < 4u);
+    t->graph_open_calls++;
+    t->graph_open_last = graph;
+    mock_graph_event(t, 1u, graph);
+    return 0;
+}
+
+static int mock_voice_graph_cal(void *ctx, uint32_t token, uint32_t graph) {
+    MockTransport *t = (MockTransport *)ctx;
+    if (t->check_owner_thread) {
+        assert(pthread_equal(pthread_self(), t->owner_thread));
+    }
+    assert(token != 0u && graph < 4u);
+    t->graph_cal_calls++;
+    t->graph_cal_last = graph;
+    mock_graph_event(t, 2u, graph);
+    return 0;
+}
+
+static int mock_voice_graph_close(void *ctx, uint32_t token, uint32_t graph) {
+    MockTransport *t = (MockTransport *)ctx;
+    if (t->check_owner_thread) {
+        assert(pthread_equal(pthread_self(), t->owner_thread));
+    }
+    assert(token != 0u && graph < 4u);
+    t->graph_close_calls++;
+    t->graph_close_last = graph;
+    mock_graph_event(t, 3u, graph);
+    return 0;
+}
+
+static bool mock_saw_sg_list(const MockTransport *t, uint32_t opcode, uint32_t count,
+                             const uint32_t *sg_ids) {
+    for (unsigned i = 0u; i < t->count && i < 256u; ++i) {
+        const CapturedGpr *c = &t->pkts[i];
+        if (c->opcode != opcode || c->pid != QCOM_AR_PID_SG_LIST || c->raw[14] != count) continue;
+        bool match = true;
+        for (uint32_t j = 0u; j < count; ++j) {
+            if (c->raw[15u + j] != sg_ids[j]) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
 }
 
 static void mock_queue_lock(void *ctx) {
@@ -354,6 +416,19 @@ static void test_cs35l41_init_routes_and_dai(void) {
     assert(((mock_reg_get(&hw.amp[0], CS35L41_REG_PLL_CLK_CTRL) >> 5) & 0x3Fu) == CS35L41_PLL_CLK_1P536MHZ);
 }
 
+static const uint32_t kTestRxHandsetSgs[5] = {
+    0xB000016Au, 0xB0000045u, 0xB00001D9u, 0xB0000041u, 0xB0000040u,
+};
+static const uint32_t kTestRxSpeakerSgs[5] = {
+    0xB0000002u, 0xB0000043u, 0xB0000042u, 0xB0000041u, 0xB0000040u,
+};
+static const uint32_t kTestTxHandsetSgs[3] = {
+    0xB000003Fu, 0xB000003Eu, 0xB0000039u,
+};
+static const uint32_t kTestTxSpeakerSgs[3] = {
+    0xB000003Fu, 0xB0000046u, 0xB0000003u,
+};
+
 static void test_normal_pcm_and_voice_vcpm(void) {
     MockHw hw;
     mock_hw_init(&hw);
@@ -363,7 +438,10 @@ static void test_normal_pcm_and_voice_vcpm(void) {
 
     MockTransport tr;
     memset(&tr, 0, sizeof(tr));
-    const QcomFuxiAudioTransportOps tr_ops = { mock_gpr_send, mock_mic_set, NULL, NULL, NULL, NULL };
+    const QcomFuxiAudioTransportOps tr_ops = {
+        mock_gpr_send, mock_mic_set, NULL, NULL,
+        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close, NULL, NULL
+    };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);
 
@@ -416,12 +494,15 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(rt.voice_mic_muted && !tr.mic_enabled);
     assert(ctrl.dai_mode == QCOM_CS35L41_DAI_TDM_4X32_24BIT_48K);
 
-    /* Verify VCPM SET_CFG (0x080011bc, 0x08001310, 0x0800116b) + TDM_INTF_CFG (0x0800101b on 0x4120) */
-    bool saw_vsid = false, saw_tx_ch = false, saw_cal_keys = false, saw_tdm_cfg = false, saw_rx_open = false;
+    /* Complete ACDB handset RX graph OPEN + non-persist cal + 5-SG prepare/start,
+     * then VCPM SET_CFG (VSID/TX_CH/CAL_KEYS) + TDM_INTF_CFG on 0x4120. */
+    assert(tr.graph_open_calls == 1u && tr.graph_open_last == QCOM_FUXI_GRAPH_RX_HANDSET);
+    assert(tr.graph_cal_calls == 1u && tr.graph_cal_last == QCOM_FUXI_GRAPH_RX_HANDSET);
+    assert(tr.graph_close_calls == 0u);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxHandsetSgs));
+    bool saw_vsid = false, saw_tx_ch = false, saw_cal_keys = false, saw_tdm_cfg = false;
     for (unsigned i = 0u; i < tr.count; ++i) {
-        if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_OPEN && tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET) {
-            saw_rx_open = true;
-        }
         if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG && tr.pkts[i].iid == QCOM_AR_VCPM_IID) {
             if (tr.pkts[i].pid == QCOM_VCPM_PID_VSID) {
                 assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1);
@@ -430,7 +511,7 @@ static void test_normal_pcm_and_voice_vcpm(void) {
                 assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 1u);
                 saw_tx_ch = true;
             } else if (tr.pkts[i].pid == QCOM_VCPM_PID_CAL_KEYS) {
-                assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 3u);
+                assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 6u);
                 saw_cal_keys = true;
             }
         } else if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG &&
@@ -444,7 +525,7 @@ static void test_normal_pcm_and_voice_vcpm(void) {
             saw_tdm_cfg = true;
         }
     }
-    assert(saw_rx_open && saw_vsid && saw_tx_ch && saw_cal_keys && saw_tdm_cfg);
+    assert(saw_vsid && saw_tx_ch && saw_cal_keys && saw_tdm_cfg);
 
     /* 5. DUPLEX on SIM 1 (handset) -> RX + TX running, WCD9385 AMIC1 auto-enabled even with EP_MIC=0 */
     tr.count = 0u;
@@ -466,8 +547,14 @@ static void test_normal_pcm_and_voice_vcpm(void) {
         }
     }
     assert(saw_dma_cfg);
+    assert(tr.graph_open_calls == 2u && tr.graph_open_last == QCOM_FUXI_GRAPH_TX_HANDSET);
+    assert(tr.graph_cal_calls == 2u && tr.graph_cal_last == QCOM_FUXI_GRAPH_TX_HANDSET);
+    assert(tr.graph_close_calls == 0u);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxHandsetSgs));
 
-    /* 6. Live mid-call switch: handset -> speakerphone -> handset WITHOUT GRAPH_CLOSE/STOP! */
+    /* 6. Mid-call switch: handset -> speakerphone -> handset rebuilds the complete
+     * ACDB route graph pair (stop/close old route, open/cal/prepare/start new route). */
     tr.count = 0u;
     assert(qcom_fuxi_audio_voice_set_route(&rt, QCOM_VOICE_ROUTE_SPEAKERPHONE) == 0);
     assert(!hw.gpio_level[QCOM_CS35L41_RCV_SWITCH_GPIO]);
@@ -475,10 +562,17 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(ctrl.amp_gain[0] == CS35L41_GAIN_SPEAKER && ctrl.amp_gain[1] == CS35L41_GAIN_SPEAKER);
     assert(tr.mic_enabled && tr.mic_mask == QCOM_FUXI_MIC_MASK_ENDFIRE);
     assert(rt.voice_rx_started && rt.voice_tx_started);
+    assert(tr.graph_close_calls == 2u && tr.graph_close_last == QCOM_FUXI_GRAPH_RX_HANDSET);
+    assert(tr.graph_open_calls == 4u && tr.graph_open_last == QCOM_FUXI_GRAPH_TX_SPEAKER);
+    assert(tr.graph_cal_calls == 4u && tr.graph_cal_last == QCOM_FUXI_GRAPH_TX_SPEAKER);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 3u, kTestTxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 5u, kTestRxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxSpeakerSgs));
     bool saw_tx_ch2 = false, saw_tdm_spk = false, saw_dma_2ch = false;
     for (unsigned i = 0u; i < tr.count; ++i) {
-        assert(tr.pkts[i].opcode != QCOM_AR_OP_GRAPH_CLOSE);
-        assert(tr.pkts[i].opcode != QCOM_AR_OP_GRAPH_STOP);
         if (tr.pkts[i].pid == QCOM_VCPM_PID_VOICE_TX_CH) {
             assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 2u);
             saw_tx_ch2 = true;
@@ -499,10 +593,15 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(ctrl.amp_powered[0] && !ctrl.amp_powered[1]);
     assert(ctrl.amp_gain[0] == CS35L41_GAIN_HANDSET);
     assert(tr.mic_enabled && tr.mic_mask == QCOM_FUXI_MIC_MASK_AMIC1);
-    for (unsigned i = 0u; i < tr.count; ++i) {
-        assert(tr.pkts[i].opcode != QCOM_AR_OP_GRAPH_CLOSE);
-        assert(tr.pkts[i].opcode != QCOM_AR_OP_GRAPH_STOP);
-    }
+    assert(tr.graph_close_calls == 4u && tr.graph_close_last == QCOM_FUXI_GRAPH_RX_SPEAKER);
+    assert(tr.graph_open_calls == 6u && tr.graph_open_last == QCOM_FUXI_GRAPH_TX_HANDSET);
+    assert(tr.graph_cal_calls == 6u && tr.graph_cal_last == QCOM_FUXI_GRAPH_TX_HANDSET);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 3u, kTestTxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 5u, kTestRxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxHandsetSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxHandsetSgs));
 
     /* Mic mute toggle + route switch while muted keeps mic muted until unmuted */
     assert(qcom_fuxi_audio_voice_set_mic_mute(&rt, true) == 0);
@@ -512,46 +611,47 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(qcom_fuxi_audio_voice_set_mic_mute(&rt, false) == 0);
     assert(tr.mic_enabled && tr.mic_mask == QCOM_FUXI_MIC_MASK_ENDFIRE);
 
-    /* 7. Switch to SIM 2 (VSID 0x11dc5000) directly in SPEAKERPHONE -> opens 0xB0000002/0x4433 & 0xB0000003/0x43AD */
+    /* 7. Switch to SIM 2 (VSID 0x11dc5000) directly in SPEAKERPHONE -> tears down the
+     * SIM 1 graph pair and opens the speakerphone ACDB RX/TX graphs for SIM 2. */
     tr.count = 0u;
+    const unsigned close_before_sim2 = tr.graph_close_calls;
+    const unsigned open_before_sim2 = tr.graph_open_calls;
+    const unsigned cal_before_sim2 = tr.graph_cal_calls;
     assert(qcom_fuxi_audio_voice_set_phase(&rt, VOICE_PHASE_DUPLEX, 1u, QCOM_VOICE_ROUTE_SPEAKERPHONE) == 0);
     assert(rt.voice_vsid == QCOM_VOICE_VSID_SIM2);
     assert(rt.voice_rx_dev_sg == QCOM_TUTU_SG_VOICE_RX_DEV_SPEAKER);
     assert(rt.voice_rx_sink_iid == QCOM_TUTU_IID_TDM_SINK_SPEAKER);
     assert(rt.voice_tx_dev_sg == QCOM_TUTU_SG_VOICE_TX_DEV_SPEAKER);
     assert(rt.voice_tx_src_iid == QCOM_TUTU_IID_MIC_DMA_SPEAKER);
-    bool saw_sim2_vsid = false, saw_spk_rx_open = false, saw_spk_tx_open = false;
+    assert(tr.graph_close_calls == close_before_sim2 + 2u);
+    assert(tr.graph_open_calls == open_before_sim2 + 2u &&
+           tr.graph_open_last == QCOM_FUXI_GRAPH_TX_SPEAKER);
+    assert(tr.graph_cal_calls == cal_before_sim2 + 2u &&
+           tr.graph_cal_last == QCOM_FUXI_GRAPH_TX_SPEAKER);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxSpeakerSgs));
+    bool saw_sim2_vsid = false;
     for (unsigned i = 0u; i < tr.count; ++i) {
         if (tr.pkts[i].pid == QCOM_VCPM_PID_VSID && tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM2) {
             saw_sim2_vsid = true;
-        } else if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_OPEN &&
-                   tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_RX_DEV_SPEAKER) {
-            saw_spk_rx_open = true;
-        } else if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_OPEN &&
-                   tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_TX_DEV_SPEAKER) {
-            saw_spk_tx_open = true;
         }
     }
-    assert(saw_sim2_vsid && saw_spk_rx_open && saw_spk_tx_open);
+    assert(saw_sim2_vsid);
 
-    /* 8. End call -> VOICE_PHASE_IDLE closes 0xB0000002 & 0xB0000003, restores I2S mode & amps OFF */
+    /* 8. End call -> VOICE_PHASE_IDLE stops/closes both speakerphone graphs, restores I2S & amps OFF */
     tr.count = 0u;
+    const unsigned close_before_end = tr.graph_close_calls;
     assert(qcom_fuxi_audio_voice_set_phase(&rt, VOICE_PHASE_IDLE, 1u, QCOM_VOICE_ROUTE_HANDSET) == 0);
     assert(!rt.voice_rx_open && !rt.voice_tx_open);
     assert(!tr.mic_enabled);
     assert(ctrl.route == QCOM_CS35L41_ROUTE_OFF);
     assert(ctrl.dai_mode == QCOM_CS35L41_DAI_I2S_16BIT_48K);
-    bool saw_spk_rx_close = false, saw_spk_tx_close = false;
-    for (unsigned i = 0u; i < tr.count; ++i) {
-        if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_CLOSE &&
-            tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_RX_DEV_SPEAKER) {
-            saw_spk_rx_close = true;
-        } else if (tr.pkts[i].opcode == QCOM_AR_OP_GRAPH_CLOSE &&
-                   tr.pkts[i].arg1 == QCOM_TUTU_SG_VOICE_TX_DEV_SPEAKER) {
-            saw_spk_tx_close = true;
-        }
-    }
-    assert(saw_spk_rx_close && saw_spk_tx_close);
+    assert(tr.graph_close_calls == close_before_end + 2u &&
+           tr.graph_close_last == QCOM_FUXI_GRAPH_RX_SPEAKER);
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 3u, kTestTxSpeakerSgs));
+    assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_STOP, 5u, kTestRxSpeakerSgs));
 }
 
 static void test_ringback_auto_enable_and_step_arbitration(void) {
@@ -565,7 +665,9 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
     memset(&tr, 0, sizeof(tr));
     pthread_mutex_init(&tr.mtx, NULL);
     const QcomFuxiAudioTransportOps tr_ops = {
-        mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce, mock_queue_lock, mock_queue_unlock
+        mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce,
+        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close,
+        mock_queue_lock, mock_queue_unlock
     };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);
@@ -687,7 +789,9 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
 static void test_cmd_queue_bounds_and_validation(void) {
     QcomFuxiAudioRt rt;
     /* Mismatched queue_lock without queue_unlock must fail */
-    const QcomFuxiAudioTransportOps bad_ops = { NULL, NULL, NULL, NULL, mock_queue_lock, NULL };
+    const QcomFuxiAudioTransportOps bad_ops = {
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, mock_queue_lock, NULL
+    };
     assert(qcom_fuxi_audio_rt_init(&rt, NULL, &bad_ops, NULL, 0x2001u) == QCOM_FUXI_ERR_INVALID);
 
     assert(qcom_fuxi_audio_rt_init(&rt, NULL, NULL, NULL, 0x2001u) == 0);
@@ -785,7 +889,8 @@ static void test_multithreaded_command_queue_stress(void) {
 
     /* Exercise built-in freestanding C11 atomic spinlock (queue_lock/unlock == NULL) */
     const QcomFuxiAudioTransportOps tr_ops = {
-        mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce, NULL, NULL
+        mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce,
+        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close, NULL, NULL
     };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);

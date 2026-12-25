@@ -181,21 +181,26 @@ uint32_t qcom_ar_build_vcpm_tx_channels_cfg(uint8_t *out, uint32_t cap, uint32_t
 }
 
 uint32_t qcom_ar_build_vcpm_cal_keys_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
-                                         uint32_t token, uint32_t vsid,
-                                         uint32_t voc_mode, uint32_t tty_mode, uint32_t vol_step) {
+                                         uint32_t token, uint32_t vsid, uint32_t volume_level) {
     GprWriter w;
     w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
-    /* 16-byte param hdr + 32-byte body ({vsid, 3, key0, val0, key1, val1, key2, val2}) = 48 bytes */
-    w_apm_cmd_hdr(&w, 48u);
-    w_apm_param_hdr(&w, QCOM_AR_VCPM_IID, QCOM_VCPM_PID_CAL_KEYS, 32u);
+    /* 16-byte param hdr + 56-byte body ({vsid, 6, 6 * {cal_key_id, value}}) = 72 bytes */
+    w_apm_cmd_hdr(&w, 72u);
+    w_apm_param_hdr(&w, QCOM_AR_VCPM_IID, QCOM_VCPM_PID_CAL_KEYS, 56u);
     w_put32(&w, vsid);
-    w_put32(&w, 3u);
-    w_put32(&w, QCOM_VCPM_KEY_VOC_MODE);
-    w_put32(&w, voc_mode);
-    w_put32(&w, QCOM_VCPM_KEY_TTY_MODE);
-    w_put32(&w, tty_mode);
-    w_put32(&w, QCOM_VCPM_KEY_VOLUME_STEP);
-    w_put32(&w, vol_step);
+    w_put32(&w, 6u);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_VOCODER_CLASS);
+    w_put32(&w, QCOM_VCPM_VAL_VOCODER_EVS);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_SAMPLING_RATE);
+    w_put32(&w, QCOM_VCPM_VAL_SR_SWB);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_VOLUME_LEVEL);
+    w_put32(&w, volume_level > 5u ? 5u : volume_level);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_BWE);
+    w_put32(&w, 0u);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_NETWORK);
+    w_put32(&w, QCOM_VCPM_VAL_IP_NETWORK_LTE);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_VOL_BOOST);
+    w_put32(&w, 0u);
     return w_finish(&w);
 }
 
@@ -258,12 +263,99 @@ static int send_vcpm_tx_channels(QcomFuxiAudioRt *rt, uint32_t vsid, uint32_t tx
     return send_pkt(rt, pkt, len);
 }
 
-static int send_vcpm_cal_keys(QcomFuxiAudioRt *rt, uint32_t vsid, uint32_t voc_mode) {
+static int send_vcpm_cal_keys(QcomFuxiAudioRt *rt, uint32_t vsid, uint32_t volume_level) {
     uint8_t pkt[128];
     const uint32_t len = qcom_ar_build_vcpm_cal_keys_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
-                                                         ++rt->gpr_token, vsid,
-                                                         voc_mode, 0u, 0u);
+                                                         ++rt->gpr_token, vsid, volume_level);
     return send_pkt(rt, pkt, len);
+}
+
+/* Complete Tutu ACDB v2 voice-call graph subgraph ID lists (matching the
+ * graph payloads in package/FuxiVoiceGraphData.h and GSL graph management). */
+static const uint32_t kRxHandsetGraphSgs[] = {
+    0xB000016Au, 0xB0000045u, 0xB00001D9u, 0xB0000041u, 0xB0000040u,
+};
+static const uint32_t kRxSpeakerGraphSgs[] = {
+    0xB0000002u, 0xB0000043u, 0xB0000042u, 0xB0000041u, 0xB0000040u,
+};
+static const uint32_t kTxHandsetGraphSgs[] = {
+    0xB000003Fu, 0xB000003Eu, 0xB0000039u,
+};
+static const uint32_t kTxSpeakerGraphSgs[] = {
+    0xB000003Fu, 0xB0000046u, 0xB0000003u,
+};
+
+static uint32_t voice_graph_sel(QcomVoiceRoute route, bool tx) {
+    if (tx) return route == QCOM_VOICE_ROUTE_SPEAKERPHONE
+                      ? (uint32_t)QCOM_FUXI_GRAPH_TX_SPEAKER
+                      : (uint32_t)QCOM_FUXI_GRAPH_TX_HANDSET;
+    return route == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? (uint32_t)QCOM_FUXI_GRAPH_RX_SPEAKER
+               : (uint32_t)QCOM_FUXI_GRAPH_RX_HANDSET;
+}
+
+static const uint32_t *voice_graph_sgs(QcomVoiceRoute route, bool tx, uint32_t *out_count) {
+    if (tx) {
+        if (route == QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+            *out_count = (uint32_t)(sizeof(kTxSpeakerGraphSgs) / sizeof(kTxSpeakerGraphSgs[0]));
+            return kTxSpeakerGraphSgs;
+        }
+        *out_count = (uint32_t)(sizeof(kTxHandsetGraphSgs) / sizeof(kTxHandsetGraphSgs[0]));
+        return kTxHandsetGraphSgs;
+    }
+    if (route == QCOM_VOICE_ROUTE_SPEAKERPHONE) {
+        *out_count = (uint32_t)(sizeof(kRxSpeakerGraphSgs) / sizeof(kRxSpeakerGraphSgs[0]));
+        return kRxSpeakerGraphSgs;
+    }
+    *out_count = (uint32_t)(sizeof(kRxHandsetGraphSgs) / sizeof(kRxHandsetGraphSgs[0]));
+    return kRxHandsetGraphSgs;
+}
+
+static uint32_t build_graph_list_cmd(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                     uint32_t token, uint32_t opcode,
+                                     const uint32_t *sg_ids, uint32_t count) {
+    if (!out || !sg_ids || !count || count > 15u) return 0u;
+    GprWriter w;
+    const uint32_t body = 4u + 4u * count;
+    const uint32_t aligned = (body + 7u) & ~7u;
+    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, opcode);
+    w_apm_cmd_hdr(&w, 16u + aligned);
+    w_apm_param_hdr(&w, QCOM_AR_APM_IID, QCOM_AR_PID_SG_LIST, body);
+    w_put32(&w, count);
+    for (uint32_t i = 0u; i < count; ++i) w_put32(&w, sg_ids[i]);
+    while (w.len < QCOM_GPR_HEADER_BYTES + 16u + 16u + aligned) w_put32(&w, 0u);
+    return w_finish(&w);
+}
+
+static int send_graph_list_cmd(QcomFuxiAudioRt *rt, uint32_t opcode,
+                               QcomVoiceRoute route, bool tx) {
+    uint8_t pkt[128];
+    uint32_t count = 0u;
+    const uint32_t *sg_ids = voice_graph_sgs(route, tx, &count);
+    const uint32_t len = build_graph_list_cmd(pkt, sizeof(pkt), rt->gpr_src_port,
+                                              ++rt->gpr_token, opcode, sg_ids, count);
+    return len ? send_pkt(rt, pkt, len) : QCOM_FUXI_ERR_INVALID;
+}
+
+typedef enum {
+    VOICE_GRAPH_CMD_OPEN = 0,
+    VOICE_GRAPH_CMD_CAL = 1,
+    VOICE_GRAPH_CMD_CLOSE = 2,
+} VoiceGraphCmd;
+
+static int send_voice_graph_cmd(QcomFuxiAudioRt *rt, VoiceGraphCmd cmd,
+                                QcomVoiceRoute route, bool tx) {
+    const uint32_t graph = voice_graph_sel(route, tx);
+    if (!rt->transport.voice_graph_open || !rt->transport.voice_graph_cal ||
+        !rt->transport.voice_graph_close) {
+        return QCOM_FUXI_ERR_INVALID;
+    }
+    const uint32_t token = ++rt->gpr_token;
+    if (cmd == VOICE_GRAPH_CMD_OPEN)
+        return rt->transport.voice_graph_open(rt->transport_ctx, token, graph);
+    if (cmd == VOICE_GRAPH_CMD_CAL)
+        return rt->transport.voice_graph_cal(rt->transport_ctx, token, graph);
+    return rt->transport.voice_graph_close(rt->transport_ctx, token, graph);
 }
 
 static int send_tdm_intf_cfg(QcomFuxiAudioRt *rt, uint32_t sink_iid, uint32_t slot_mask) {
@@ -446,44 +538,40 @@ static int sync_normal_pcm_route(QcomFuxiAudioRt *rt) {
 
 static int teardown_voice_graphs(QcomFuxiAudioRt *rt) {
     int rc = 0;
-    const uint32_t tx_dev_sg =
-        rt->voice_tx_dev_sg ? rt->voice_tx_dev_sg : QCOM_TUTU_SG_VOICE_TX_DEV_HANDSET;
-    const uint32_t rx_dev_sg =
-        rt->voice_rx_dev_sg ? rt->voice_rx_dev_sg : QCOM_TUTU_SG_VOICE_RX_DEV_HANDSET;
+    const QcomVoiceRoute tx_route = rt->voice_tx_open
+        ? (QcomVoiceRoute)rt->voice_tx_route : rt->voice_route;
+    const QcomVoiceRoute rx_route = rt->voice_rx_open
+        ? (QcomVoiceRoute)rt->voice_rx_route : rt->voice_route;
 
     if (rt->voice_tx_started) {
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_STRM);
-        if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, tx_dev_sg);
-        if (rc != 0) return rc;
+        const int r = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_STOP, tx_route, true);
+        if (r != 0 && rc == 0) rc = r;
         rt->voice_tx_started = false;
     }
     if (rt->voice_rx_started) {
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_RX_STRM);
-        if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rx_dev_sg);
-        if (rc != 0) return rc;
+        const int r = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rx_route, false);
+        if (r != 0 && rc == 0) rc = r;
         rt->voice_rx_started = false;
     }
     if (rt->voice_tx_open) {
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_TX_STRM);
-        if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, tx_dev_sg);
-        if (rc != 0) return rc;
+        const int r = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CLOSE, tx_route, true);
+        if (r != 0 && rc == 0) rc = r;
         rt->voice_tx_open = false;
         rt->voice_tx_dev_sg = 0u;
         rt->voice_tx_src_iid = 0u;
+        rt->voice_tx_route = 0u;
     }
     if (rt->voice_rx_open) {
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, QCOM_TUTU_SG_VOICE_RX_STRM);
-        if (rc != 0) return rc;
-        rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_CLOSE, rx_dev_sg);
-        if (rc != 0) return rc;
+        const int r = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CLOSE, rx_route, false);
+        if (r != 0 && rc == 0) rc = r;
         rt->voice_rx_open = false;
         rt->voice_rx_dev_sg = 0u;
         rt->voice_rx_sink_iid = 0u;
+        rt->voice_rx_route = 0u;
     }
-    return set_mic_hw(rt, false, 0u);
+    const int r = set_mic_hw(rt, false, 0u);
+    if (r != 0 && rc == 0) rc = r;
+    return rc;
 }
 
 int qcom_fuxi_audio_rt_init(QcomFuxiAudioRt *rt, QcomCs35l41Controller *amps,
@@ -735,8 +823,14 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
     const uint32_t prev_vsid = rt->voice_vsid;
     int rc = 0;
 
-    /* If VSID changed while voice graphs were open, cleanly tear them down first. */
-    if ((rt->voice_rx_open || rt->voice_tx_open) && vsid != prev_vsid) {
+    /* A VSID change or live route change while voice graphs are open must
+     * cleanly stop/close the old ACDB graph before bringing up the new one. */
+    const bool graphs_open = rt->voice_rx_open || rt->voice_tx_open;
+    const bool route_changed =
+        (rt->voice_rx_open && rt->voice_rx_route != (uint32_t)route) ||
+        (rt->voice_tx_open && rt->voice_tx_route != (uint32_t)route);
+    if (graphs_open && (vsid != prev_vsid ||
+                        (phase != VOICE_PHASE_IDLE && route_changed))) {
         rc = teardown_voice_graphs(rt);
         if (rc != 0) return rc;
     }
@@ -842,25 +936,54 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         rc = ensure_amp_dai_mode(rt, target_dai);
         if (rc != 0) return rc;
 
+        /* Open the complete ACDB RX graph (all 5 handset/speaker subgraphs) and
+         * immediately push its non-persistent ACDB calibration payload. */
+        const QcomVoiceRoute rx_route = route;
+        bool rx_new = false;
         if (!rt->voice_rx_open) {
-            rt->voice_rx_dev_sg = rx_dev_sg_for_voice_route(route);
-            rt->voice_rx_sink_iid = rx_sink_iid_for_voice_route(route);
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_rx_dev_sg);
-            if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_RX_STRM);
+            rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_OPEN, rx_route, false);
             if (rc != 0) return rc;
             rt->voice_rx_open = true;
+            rt->voice_rx_route = (uint32_t)rx_route;
+            rt->voice_rx_dev_sg = rx_dev_sg_for_voice_route(rx_route);
+            rt->voice_rx_sink_iid = rx_sink_iid_for_voice_route(rx_route);
+            rx_new = true;
+        }
+        if (rx_new) {
+            rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, rx_route, false);
+            if (rc != 0) return rc;
         }
 
         const bool want_tx = (phase == VOICE_PHASE_DUPLEX);
-        if (want_tx && !rt->voice_tx_open) {
-            rt->voice_tx_dev_sg = tx_dev_sg_for_voice_route(route);
-            rt->voice_tx_src_iid = tx_src_iid_for_voice_route(route);
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, rt->voice_tx_dev_sg);
+        if (want_tx) {
+            bool tx_new = false;
+            if (!rt->voice_tx_open) {
+                rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_OPEN, route, true);
+                if (rc != 0) return rc;
+                rt->voice_tx_open = true;
+                rt->voice_tx_route = (uint32_t)route;
+                rt->voice_tx_dev_sg = tx_dev_sg_for_voice_route(route);
+                rt->voice_tx_src_iid = tx_src_iid_for_voice_route(route);
+                tx_new = true;
+            }
+            if (tx_new) {
+                rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, route, true);
+                if (rc != 0) return rc;
+            }
+        } else if (rt->voice_tx_open) {
+            if (rt->voice_tx_started) {
+                rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_STOP,
+                                         (QcomVoiceRoute)rt->voice_tx_route, true);
+                if (rc != 0) return rc;
+                rt->voice_tx_started = false;
+            }
+            rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CLOSE,
+                                      (QcomVoiceRoute)rt->voice_tx_route, true);
             if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_OPEN, QCOM_TUTU_SG_VOICE_TX_STRM);
-            if (rc != 0) return rc;
-            rt->voice_tx_open = true;
+            rt->voice_tx_open = false;
+            rt->voice_tx_dev_sg = 0u;
+            rt->voice_tx_src_iid = 0u;
+            rt->voice_tx_route = 0u;
         }
 
         /* Bind VSID + TX channel count + calibration keys + TDM/CODEC_DMA interface cfg. */
@@ -868,7 +991,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         if (rc != 0) return rc;
         rc = send_vcpm_tx_channels(rt, vsid, tx_channels_for_voice_route(route));
         if (rc != 0) return rc;
-        rc = send_vcpm_cal_keys(rt, vsid, 3u /* wideband / EVS default */);
+        rc = send_vcpm_cal_keys(rt, vsid, 3u /* default voice volume level */);
         if (rc != 0) return rc;
         if (use_tdm) {
             rc = send_tdm_intf_cfg(rt, rt->voice_rx_sink_iid, tdm_slot_mask_for_voice_route(route));
@@ -881,13 +1004,9 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         }
 
         if (!rt->voice_rx_started) {
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rt->voice_rx_dev_sg);
+            rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rx_route, false);
             if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_RX_STRM);
-            if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, rt->voice_rx_dev_sg);
-            if (rc != 0) return rc;
-            rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_RX_STRM);
+            rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_START, rx_route, false);
             if (rc != 0) return rc;
             rt->voice_rx_started = true;
         }
@@ -898,33 +1017,21 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         }
 
         if (want_tx) {
-            /* Preserve user mute state if already in DUPLEX on the same SIM slot. */
-            if (prev_phase != VOICE_PHASE_DUPLEX || vsid != prev_vsid) {
+            /* Preserve user mute state if already in DUPLEX on the same graph. */
+            if (prev_phase != VOICE_PHASE_DUPLEX) {
                 rt->voice_mic_muted = false;
             }
             rc = set_mic_hw(rt, !rt->voice_mic_muted,
                             rt->voice_mic_muted ? 0u : mic_mask_for_voice_route(route));
             if (rc != 0) return rc;
             if (!rt->voice_tx_started) {
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rt->voice_tx_dev_sg);
+                rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, route, true);
                 if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, QCOM_TUTU_SG_VOICE_TX_STRM);
-                if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, rt->voice_tx_dev_sg);
-                if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_START, QCOM_TUTU_SG_VOICE_TX_STRM);
+                rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_START, route, true);
                 if (rc != 0) return rc;
                 rt->voice_tx_started = true;
             }
         } else {
-            /* Early media: RX-only, TX mic muted and stopped. */
-            if (rt->voice_tx_started) {
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_TUTU_SG_VOICE_TX_STRM);
-                if (rc != 0) return rc;
-                rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, rt->voice_tx_dev_sg);
-                if (rc != 0) return rc;
-                rt->voice_tx_started = false;
-            }
             rt->voice_mic_muted = true;
             rc = set_mic_hw(rt, false, 0u);
             if (rc != 0) return rc;
@@ -957,33 +1064,18 @@ int qcom_fuxi_audio_voice_set_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
     rt->voice_route = route;
     sync_atomic_mirrors(rt);
 
-    /* Live mid-call handset <-> speakerphone transition:
-     * NEVER stop/close the VCPM voice graph; update GPIO 68 + CS35L41 power/gain +
-     * TDM slot mask + VCPM TX channels + CODEC_DMA/WCD9385 mic mask in place. */
-    if (rt->amps) {
-        const int rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
-        if (rc != 0) return rc;
-    }
-    if ((rt->voice_phase == VOICE_PHASE_EARLY_MEDIA || rt->voice_phase == VOICE_PHASE_DUPLEX) &&
-        rt->voice_sink_mode == QCOM_FUXI_VOICE_SINK_TDM && rt->voice_rx_open) {
-        const int rc = send_tdm_intf_cfg(rt, rt->voice_rx_sink_iid,
-                                         tdm_slot_mask_for_voice_route(route));
-        if (rc != 0) return rc;
-    }
-    if (rt->voice_phase == VOICE_PHASE_DUPLEX) {
-        int rc = send_vcpm_tx_channels(rt, rt->voice_vsid, tx_channels_for_voice_route(route));
-        if (rc != 0) return rc;
-        if (rt->voice_tx_open) {
-            rc = send_codec_dma_intf_cfg(rt, rt->voice_tx_src_iid,
-                                         codec_dma_mask_for_voice_route(route));
+    if (rt->voice_phase == VOICE_PHASE_LOCAL_RINGBACK) {
+        if (rt->amps) {
+            const int rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
             if (rc != 0) return rc;
         }
-        if (!rt->voice_mic_muted) {
-            rc = set_mic_hw(rt, true, mic_mask_for_voice_route(route));
-            if (rc != 0) return rc;
-        }
+        return 0;
     }
-    return 0;
+
+    /* Live early-media / duplex handset <-> speakerphone switch: the ACDB RX/TX
+     * device and post-processing subgraphs differ per route, so stop/close the
+     * old complete graph pair and reopen the new route's ACDB graphs. */
+    return qcom_fuxi_audio_voice_set_phase(rt, rt->voice_phase, rt->voice_sim_slot, route);
 }
 
 int qcom_fuxi_audio_voice_set_mic_mute(QcomFuxiAudioRt *rt, bool muted) {

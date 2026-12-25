@@ -66,13 +66,24 @@ extern "C" {
 #define QCOM_AR_PID_PCM_TDM_INTF_CFG        0x0800101Bu
 #define QCOM_AR_PID_CODEC_DMA_INTF_CFG      0x08001063u
 
-/* AudioReach VCPM voice call APM SET_CFG parameter IDs */
+/* AudioReach VCPM voice call APM SET_CFG parameter IDs (spf/api/vcpm/vcpm_api.h) */
 #define QCOM_VCPM_PID_VSID                  0x080011BCu
 #define QCOM_VCPM_PID_VOICE_TX_CH           0x08001310u
 #define QCOM_VCPM_PID_CAL_KEYS              0x0800116Bu
-#define QCOM_VCPM_KEY_VOC_MODE              0x08001166u
-#define QCOM_VCPM_KEY_TTY_MODE              0x080011B6u
-#define QCOM_VCPM_KEY_VOLUME_STEP           0x08001167u
+#define QCOM_VCPM_CAL_KEY_VOCODER_CLASS     0x08001164u
+#define QCOM_VCPM_CAL_KEY_SAMPLING_RATE     0x08001165u
+#define QCOM_VCPM_CAL_KEY_VOLUME_LEVEL      0x08001166u
+#define QCOM_VCPM_CAL_KEY_BWE               0x08001167u
+#define QCOM_VCPM_CAL_KEY_NETWORK           0x080011B5u
+#define QCOM_VCPM_CAL_KEY_VOL_BOOST         0x080011B6u
+#define QCOM_VCPM_VAL_VOCODER_AMR           0x08001168u
+#define QCOM_VCPM_VAL_VOCODER_EVRC          0x08001169u
+#define QCOM_VCPM_VAL_VOCODER_EVS           0x0800116Au
+#define QCOM_VCPM_VAL_IP_NETWORK_LTE        0x080011BAu
+#define QCOM_VCPM_VAL_SR_NB                 0x00001F40u
+#define QCOM_VCPM_VAL_SR_WB                 0x00003E80u
+#define QCOM_VCPM_VAL_SR_SWB                0x00007D00u
+#define QCOM_VCPM_VAL_SR_FB                 0x0000BB80u
 
 /* Dual-SIM Qualcomm Voice System IDs (VOICEMMODE1 / VOICEMMODE2) */
 #define QCOM_VOICE_VSID_SIM1                0x11C05000u
@@ -174,6 +185,17 @@ typedef enum {
     QCOM_FUXI_VOICE_SINK_MI2S = 1,
 } QcomFuxiVoiceSinkMode;
 
+/* Complete Tutu ACDB v2 voice-call graphs (payload order matches FuxiVoiceGraphData.h):
+ *   0 = RX handset, 1 = RX speakerphone, 2 = TX handset, 3 = TX speakerphone.
+ * Each GRAPH_OPEN carries the full ACDB subgraph/container/module/connection set;
+ * GRAPH_PREPARE/START/STOP use the graph's complete SUB_GRAPH_LIST. */
+typedef enum {
+    QCOM_FUXI_GRAPH_RX_HANDSET = 0,
+    QCOM_FUXI_GRAPH_RX_SPEAKER = 1,
+    QCOM_FUXI_GRAPH_TX_HANDSET = 2,
+    QCOM_FUXI_GRAPH_TX_SPEAKER = 3,
+} QcomFuxiVoiceGraph;
+
 typedef enum {
     QCOM_FUXI_CMD_NONE = 0,
     QCOM_FUXI_CMD_ENDPOINT_ACTIVE = 1,
@@ -230,6 +252,13 @@ typedef struct {
     /* Optional quiesce hook invoked on the audio thread right before VCPM takes over
      * Secondary LPAIF / CODEC_DMA TX3 (for boards managing PCM graphs externally). */
     int (*pcm_quiesce)(void *ctx, bool stop_play, bool stop_cap);
+    /* Required for cellular voice calls: send the prebuilt out-of-band
+     * GRAPH_OPEN / APM_SET_CFG calibration / GRAPH_CLOSE command for one of the
+     * four ACDB voice graphs (graph is a QcomFuxiVoiceGraph selector). Each
+     * returns 0 when the GPR command was accepted for transmission. */
+    int (*voice_graph_open)(void *ctx, uint32_t token, uint32_t graph);
+    int (*voice_graph_cal)(void *ctx, uint32_t token, uint32_t graph);
+    int (*voice_graph_close)(void *ctx, uint32_t token, uint32_t graph);
     /* Optional lock/unlock hooks guarding the cross-thread command queue.
      * Both must be set together, or both NULL to use the built-in C11 atomic spinlock. */
     void (*queue_lock)(void *ctx);
@@ -264,6 +293,8 @@ typedef struct {
     uint32_t voice_rx_sink_iid;       /* currently open TDM_SINK IID (0x4120 or 0x4433) */
     uint32_t voice_tx_dev_sg;         /* currently open TX device SG (0xB0000039 or 0xB0000003) */
     uint32_t voice_tx_src_iid;        /* currently open CODEC_DMA IID (0x43AF or 0x43AD) */
+    uint32_t voice_rx_route;          /* QcomVoiceRoute used by the open RX graph */
+    uint32_t voice_tx_route;          /* QcomVoiceRoute used by the open TX graph */
     bool voice_rx_open;
     bool voice_rx_started;
     bool voice_tx_open;
@@ -308,8 +339,7 @@ uint32_t qcom_ar_build_vcpm_vsid_cfg(uint8_t *out, uint32_t cap, uint32_t src_po
 uint32_t qcom_ar_build_vcpm_tx_channels_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
                                             uint32_t token, uint32_t vsid, uint32_t tx_channels);
 uint32_t qcom_ar_build_vcpm_cal_keys_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
-                                         uint32_t token, uint32_t vsid,
-                                         uint32_t voc_mode, uint32_t tty_mode, uint32_t vol_step);
+                                         uint32_t token, uint32_t vsid, uint32_t volume_level);
 uint32_t qcom_ar_build_tdm_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
                                     uint32_t token, uint32_t sink_iid, uint32_t slot_mask);
 uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
