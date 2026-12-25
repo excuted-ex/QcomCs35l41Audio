@@ -44,6 +44,7 @@ extern "C" {
 #define QCOM_AR_OP_GRAPH_STOP               0x01001003u
 #define QCOM_AR_OP_GRAPH_CLOSE              0x01001004u
 #define QCOM_AR_OP_SET_CFG                  0x01001006u
+#define QCOM_AR_OP_REGISTER_CFG             0x01001008u
 #define QCOM_AR_OP_MEM_MAP                  0x03001002u
 #define QCOM_AR_OP_MEM_UNMAP                0x03001004u
 #define QCOM_AR_OP_WRITE                    0x04001000u
@@ -158,6 +159,9 @@ extern "C" {
 #define QCOM_FUXI_EP_RECEIVER               (1u << 1)
 #define QCOM_FUXI_EP_MIC                    (1u << 2)
 
+/* Number of persistent VCPM CAL_TABLE slots per voice graph (board glue skips empty slots). */
+#define QCOM_FUXI_VOICE_PERSIST_CAL_BLOBS   3u
+
 /* Bounded cross-thread command ring capacity */
 #define QCOM_FUXI_CMD_QUEUE_CAP             32u
 
@@ -259,6 +263,9 @@ typedef struct {
     int (*voice_graph_open)(void *ctx, uint32_t token, uint32_t graph);
     int (*voice_graph_cal)(void *ctx, uint32_t token, uint32_t graph);
     int (*voice_graph_close)(void *ctx, uint32_t token, uint32_t graph);
+    /* Register one persistent VCPM CAL_TABLE blob (index 0..PERSIST_CAL_BLOBS-1)
+     * for the graph via APM_CMD_REGISTER_CFG; empty slots are skipped by board glue. */
+    int (*voice_graph_persist)(void *ctx, uint32_t token, uint32_t graph, uint32_t index);
     /* Optional lock/unlock hooks guarding the cross-thread command queue.
      * Both must be set together, or both NULL to use the built-in C11 atomic spinlock. */
     void (*queue_lock)(void *ctx);

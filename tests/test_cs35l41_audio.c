@@ -161,9 +161,12 @@ typedef struct {
     unsigned graph_open_calls;
     unsigned graph_cal_calls;
     unsigned graph_close_calls;
+    unsigned graph_persist_calls;
     uint32_t graph_open_last;
     uint32_t graph_cal_last;
     uint32_t graph_close_last;
+    uint32_t graph_persist_last;
+    uint32_t graph_persist_index_last;
     uint32_t graph_events[2048];
     unsigned graph_event_count;
     unsigned lock_calls;
@@ -284,6 +287,19 @@ static int mock_voice_graph_close(void *ctx, uint32_t token, uint32_t graph) {
     t->graph_close_calls++;
     t->graph_close_last = graph;
     mock_graph_event(t, 3u, graph);
+    return 0;
+}
+
+static int mock_voice_graph_persist(void *ctx, uint32_t token, uint32_t graph, uint32_t index) {
+    MockTransport *t = (MockTransport *)ctx;
+    if (t->check_owner_thread) {
+        assert(pthread_equal(pthread_self(), t->owner_thread));
+    }
+    assert(token != 0u && graph < 4u && index < QCOM_FUXI_VOICE_PERSIST_CAL_BLOBS);
+    t->graph_persist_calls++;
+    t->graph_persist_last = graph;
+    t->graph_persist_index_last = index;
+    mock_graph_event(t, 4u, graph);
     return 0;
 }
 
@@ -440,7 +456,8 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     memset(&tr, 0, sizeof(tr));
     const QcomFuxiAudioTransportOps tr_ops = {
         mock_gpr_send, mock_mic_set, NULL, NULL,
-        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close, NULL, NULL
+        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close,
+        mock_voice_graph_persist, NULL, NULL
     };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);
@@ -498,6 +515,8 @@ static void test_normal_pcm_and_voice_vcpm(void) {
      * then VCPM SET_CFG (VSID/TX_CH/CAL_KEYS) + TDM_INTF_CFG on 0x4120. */
     assert(tr.graph_open_calls == 1u && tr.graph_open_last == QCOM_FUXI_GRAPH_RX_HANDSET);
     assert(tr.graph_cal_calls == 1u && tr.graph_cal_last == QCOM_FUXI_GRAPH_RX_HANDSET);
+    assert(tr.graph_persist_calls == 3u && tr.graph_persist_last == QCOM_FUXI_GRAPH_RX_HANDSET &&
+           tr.graph_persist_index_last == 2u);
     assert(tr.graph_close_calls == 0u);
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxHandsetSgs));
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxHandsetSgs));
@@ -549,6 +568,8 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(saw_dma_cfg);
     assert(tr.graph_open_calls == 2u && tr.graph_open_last == QCOM_FUXI_GRAPH_TX_HANDSET);
     assert(tr.graph_cal_calls == 2u && tr.graph_cal_last == QCOM_FUXI_GRAPH_TX_HANDSET);
+    assert(tr.graph_persist_calls == 6u && tr.graph_persist_last == QCOM_FUXI_GRAPH_TX_HANDSET &&
+           tr.graph_persist_index_last == 2u);
     assert(tr.graph_close_calls == 0u);
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxHandsetSgs));
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxHandsetSgs));
@@ -667,7 +688,7 @@ static void test_ringback_auto_enable_and_step_arbitration(void) {
     const QcomFuxiAudioTransportOps tr_ops = {
         mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce,
         mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close,
-        mock_queue_lock, mock_queue_unlock
+        mock_voice_graph_persist, mock_queue_lock, mock_queue_unlock
     };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);
@@ -790,7 +811,7 @@ static void test_cmd_queue_bounds_and_validation(void) {
     QcomFuxiAudioRt rt;
     /* Mismatched queue_lock without queue_unlock must fail */
     const QcomFuxiAudioTransportOps bad_ops = {
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL, mock_queue_lock, NULL
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, mock_queue_lock, NULL
     };
     assert(qcom_fuxi_audio_rt_init(&rt, NULL, &bad_ops, NULL, 0x2001u) == QCOM_FUXI_ERR_INVALID);
 
@@ -890,7 +911,8 @@ static void test_multithreaded_command_queue_stress(void) {
     /* Exercise built-in freestanding C11 atomic spinlock (queue_lock/unlock == NULL) */
     const QcomFuxiAudioTransportOps tr_ops = {
         mock_gpr_send, mock_mic_set, mock_wake, mock_pcm_quiesce,
-        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close, NULL, NULL
+        mock_voice_graph_open, mock_voice_graph_cal, mock_voice_graph_close,
+        mock_voice_graph_persist, NULL, NULL
     };
     QcomFuxiAudioRt rt;
     assert(qcom_fuxi_audio_rt_init(&rt, &ctrl, &tr_ops, &tr, 0x2001u) == 0);

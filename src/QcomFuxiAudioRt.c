@@ -358,6 +358,21 @@ static int send_voice_graph_cmd(QcomFuxiAudioRt *rt, VoiceGraphCmd cmd,
     return rt->transport.voice_graph_close(rt->transport_ctx, token, graph);
 }
 
+static int send_voice_graph_persist(QcomFuxiAudioRt *rt, QcomVoiceRoute route,
+                                    bool tx, uint32_t index) {
+    if (!rt->transport.voice_graph_persist) return QCOM_FUXI_ERR_INVALID;
+    return rt->transport.voice_graph_persist(rt->transport_ctx, ++rt->gpr_token,
+                                             voice_graph_sel(route, tx), index);
+}
+
+static int send_voice_graph_persist_all(QcomFuxiAudioRt *rt, QcomVoiceRoute route, bool tx) {
+    for (uint32_t i = 0u; i < QCOM_FUXI_VOICE_PERSIST_CAL_BLOBS; ++i) {
+        const int rc = send_voice_graph_persist(rt, route, tx, i);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 static int send_tdm_intf_cfg(QcomFuxiAudioRt *rt, uint32_t sink_iid, uint32_t slot_mask) {
     uint8_t pkt[128];
     const uint32_t len = qcom_ar_build_tdm_intf_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
@@ -952,6 +967,8 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         if (rx_new) {
             rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, rx_route, false);
             if (rc != 0) return rc;
+            rc = send_voice_graph_persist_all(rt, rx_route, false);
+            if (rc != 0) return rc;
         }
 
         const bool want_tx = (phase == VOICE_PHASE_DUPLEX);
@@ -968,6 +985,8 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             }
             if (tx_new) {
                 rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, route, true);
+                if (rc != 0) return rc;
+                rc = send_voice_graph_persist_all(rt, route, true);
                 if (rc != 0) return rc;
             }
         } else if (rt->voice_tx_open) {
