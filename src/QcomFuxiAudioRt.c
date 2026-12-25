@@ -816,9 +816,18 @@ int qcom_fuxi_audio_on_early_media(QcomFuxiAudioRt *rt, uint32_t sim_slot, bool 
     return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_IDLE, sim_slot, rt->voice_route);
 }
 
+static QcomVoiceRoute active_voice_route(const QcomFuxiAudioRt *rt) {
+    if (!rt) return QCOM_VOICE_ROUTE_HANDSET;
+    const bool want_rcv = (rt->active_ep_mask & QCOM_FUXI_EP_RECEIVER) != 0u;
+    const bool want_spk = (rt->active_ep_mask & QCOM_FUXI_EP_SPEAKER) != 0u;
+    if (want_rcv && !want_spk) return QCOM_VOICE_ROUTE_HANDSET;
+    if (want_spk && !want_rcv) return QCOM_VOICE_ROUTE_SPEAKERPHONE;
+    return rt->voice_route;
+}
+
 int qcom_fuxi_audio_on_call_grant(QcomFuxiAudioRt *rt, uint32_t sim_slot) {
     if (!rt || sim_slot > 1u) return QCOM_FUXI_ERR_INVALID;
-    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_DUPLEX, sim_slot, rt->voice_route);
+    return qcom_fuxi_audio_voice_set_phase(rt, VOICE_PHASE_DUPLEX, sim_slot, active_voice_route(rt));
 }
 
 int qcom_fuxi_audio_on_call_end(QcomFuxiAudioRt *rt) {
@@ -837,6 +846,19 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
     const QcomVoicePhase prev_phase = rt->voice_phase;
     const uint32_t prev_vsid = rt->voice_vsid;
     int rc = 0;
+#define VOICE_PHASE_FAIL(v) do { \
+        const int _voice_rc = (v); \
+        if (_voice_rc != 0) { \
+            if (rt->transport.pcm_quiesce) \
+                (void)rt->transport.pcm_quiesce(rt->transport_ctx, true, true); \
+            (void)teardown_voice_graphs(rt); \
+            rt->voice_phase = VOICE_PHASE_IDLE; \
+            rt->voice_mic_muted = false; \
+            qcom_voice_ringback_reset(&rt->ringback); \
+            sync_atomic_mirrors(rt); \
+            return _voice_rc; \
+        } \
+    } while (0)
 
     /* A VSID change or live route change while voice graphs are open must
      * cleanly stop/close the old ACDB graph before bringing up the new one. */
@@ -846,6 +868,8 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         (rt->voice_tx_open && rt->voice_tx_route != (uint32_t)route);
     if (graphs_open && (vsid != prev_vsid ||
                         (phase != VOICE_PHASE_IDLE && route_changed))) {
+        if (rt->transport.pcm_quiesce)
+            (void)rt->transport.pcm_quiesce(rt->transport_ctx, true, true);
         rc = teardown_voice_graphs(rt);
         if (rc != 0) return rc;
     }
@@ -856,6 +880,8 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
 
     switch (phase) {
     case VOICE_PHASE_IDLE:
+        if (graphs_open && rt->transport.pcm_quiesce)
+            (void)rt->transport.pcm_quiesce(rt->transport_ctx, true, true);
         rc = teardown_voice_graphs(rt);
         if (rc != 0) return rc;
         rt->voice_phase = VOICE_PHASE_IDLE;
@@ -927,29 +953,29 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         /* Pause local PCM playback/capture before bringing up VCPM voice graphs. */
         if (rt->transport.pcm_quiesce) {
             rc = rt->transport.pcm_quiesce(rt->transport_ctx, true, true);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rt->pcm_play_started = false;
             rt->pcm_cap_started = false;
         } else if (!rt->external_pcm_graphs) {
             if (rt->pcm_play_started) {
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_PLAY);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_SPEAKER);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rt->pcm_play_started = false;
             }
             if (rt->pcm_cap_started) {
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_CAPTURE);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rc = send_graph_cmd(rt, QCOM_AR_OP_GRAPH_STOP, QCOM_AR_SG_MIC);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rt->pcm_cap_started = false;
             }
         }
 
         /* Reprogram CS35L41 DAI format/PLL cleanly while amps are off if needed. */
         rc = ensure_amp_dai_mode(rt, target_dai);
-        if (rc != 0) return rc;
+        VOICE_PHASE_FAIL(rc);
 
         /* Open the complete ACDB RX graph (all 5 handset/speaker subgraphs) and
          * immediately push its non-persistent ACDB calibration payload. */
@@ -957,7 +983,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         bool rx_new = false;
         if (!rt->voice_rx_open) {
             rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_OPEN, rx_route, false);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rt->voice_rx_open = true;
             rt->voice_rx_route = (uint32_t)rx_route;
             rt->voice_rx_dev_sg = rx_dev_sg_for_voice_route(rx_route);
@@ -966,9 +992,9 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         }
         if (rx_new) {
             rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, rx_route, false);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rc = send_voice_graph_persist_all(rt, rx_route, false);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
         }
 
         const bool want_tx = (phase == VOICE_PHASE_DUPLEX);
@@ -976,7 +1002,7 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             bool tx_new = false;
             if (!rt->voice_tx_open) {
                 rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_OPEN, route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rt->voice_tx_open = true;
                 rt->voice_tx_route = (uint32_t)route;
                 rt->voice_tx_dev_sg = tx_dev_sg_for_voice_route(route);
@@ -985,20 +1011,20 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             }
             if (tx_new) {
                 rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CAL, route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rc = send_voice_graph_persist_all(rt, route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
             }
         } else if (rt->voice_tx_open) {
             if (rt->voice_tx_started) {
                 rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_STOP,
                                          (QcomVoiceRoute)rt->voice_tx_route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rt->voice_tx_started = false;
             }
             rc = send_voice_graph_cmd(rt, VOICE_GRAPH_CMD_CLOSE,
                                       (QcomVoiceRoute)rt->voice_tx_route, true);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rt->voice_tx_open = false;
             rt->voice_tx_dev_sg = 0u;
             rt->voice_tx_src_iid = 0u;
@@ -1007,32 +1033,32 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
 
         /* Bind VSID + TX channel count + calibration keys + TDM/CODEC_DMA interface cfg. */
         rc = send_vcpm_vsid(rt, vsid);
-        if (rc != 0) return rc;
+        VOICE_PHASE_FAIL(rc);
         rc = send_vcpm_tx_channels(rt, vsid, tx_channels_for_voice_route(route));
-        if (rc != 0) return rc;
+        VOICE_PHASE_FAIL(rc);
         rc = send_vcpm_cal_keys(rt, vsid, 3u /* default voice volume level */);
-        if (rc != 0) return rc;
+        VOICE_PHASE_FAIL(rc);
         if (use_tdm) {
             rc = send_tdm_intf_cfg(rt, rt->voice_rx_sink_iid, tdm_slot_mask_for_voice_route(route));
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
         }
         if (want_tx) {
             rc = send_codec_dma_intf_cfg(rt, rt->voice_tx_src_iid,
                                          codec_dma_mask_for_voice_route(route));
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
         }
 
         if (!rt->voice_rx_started) {
             rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, rx_route, false);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_START, rx_route, false);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             rt->voice_rx_started = true;
         }
 
         if (rt->amps) {
             rc = qcom_cs35l41_set_route(rt->amps, cs35_route_for_voice(route));
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
         }
 
         if (want_tx) {
@@ -1042,18 +1068,18 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             }
             rc = set_mic_hw(rt, !rt->voice_mic_muted,
                             rt->voice_mic_muted ? 0u : mic_mask_for_voice_route(route));
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
             if (!rt->voice_tx_started) {
                 rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_PREPARE, route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rc = send_graph_list_cmd(rt, QCOM_AR_OP_GRAPH_START, route, true);
-                if (rc != 0) return rc;
+                VOICE_PHASE_FAIL(rc);
                 rt->voice_tx_started = true;
             }
         } else {
             rt->voice_mic_muted = true;
             rc = set_mic_hw(rt, false, 0u);
-            if (rc != 0) return rc;
+            VOICE_PHASE_FAIL(rc);
         }
 
         rt->voice_phase = phase;
@@ -1064,6 +1090,8 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         return QCOM_FUXI_ERR_INVALID;
     }
 }
+
+#undef VOICE_PHASE_FAIL
 
 int qcom_fuxi_audio_voice_set_route(QcomFuxiAudioRt *rt, QcomVoiceRoute route) {
     if (!rt) return QCOM_FUXI_ERR_INVALID;
