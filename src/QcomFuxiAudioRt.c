@@ -279,10 +279,10 @@ static const uint32_t kRxSpeakerGraphSgs[] = {
     0xB0000002u, 0xB0000043u, 0xB0000042u, 0xB0000041u, 0xB0000040u,
 };
 static const uint32_t kTxHandsetGraphSgs[] = {
-    0xB000003Fu, 0xB000003Eu, 0xB0000039u,
+    0xB000003Fu, 0xB00000B1u, 0xB0000039u,
 };
 static const uint32_t kTxSpeakerGraphSgs[] = {
-    0xB000003Fu, 0xB0000046u, 0xB0000003u,
+    0xB000003Fu, 0xB00000AFu, 0xB0000003u,
 };
 
 static uint32_t voice_graph_sel(QcomVoiceRoute route, bool tx) {

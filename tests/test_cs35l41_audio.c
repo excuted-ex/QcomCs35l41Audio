@@ -439,10 +439,10 @@ static const uint32_t kTestRxSpeakerSgs[5] = {
     0xB0000002u, 0xB0000043u, 0xB0000042u, 0xB0000041u, 0xB0000040u,
 };
 static const uint32_t kTestTxHandsetSgs[3] = {
-    0xB000003Fu, 0xB000003Eu, 0xB0000039u,
+    0xB000003Fu, 0xB00000B1u, 0xB0000039u,
 };
 static const uint32_t kTestTxSpeakerSgs[3] = {
-    0xB000003Fu, 0xB0000046u, 0xB0000003u,
+    0xB000003Fu, 0xB00000AFu, 0xB0000003u,
 };
 
 static void test_normal_pcm_and_voice_vcpm(void) {
