@@ -64,6 +64,7 @@ extern "C" {
 #define QCOM_AR_PID_HW_EP_MF                0x08001017u
 #define QCOM_AR_PID_FRAME_SIZE_FACTOR       0x08001018u
 #define QCOM_AR_PID_I2S_INTF_CFG            0x08001019u
+#define QCOM_AR_PID_MFC_OUTPUT_MEDIA_FMT    0x08001024u
 #define QCOM_AR_PID_PCM_TDM_INTF_CFG        0x0800101Bu
 #define QCOM_AR_PID_CODEC_DMA_INTF_CFG      0x08001063u
 
@@ -130,8 +131,10 @@ extern "C" {
 #define QCOM_TUTU_IID_MIC_DMA_SPEAKER       0x43ADu     /* CODEC_DMA_SOURCE (0x07001024) in 0xB0000003 */
 #define QCOM_TUTU_IID_VOC_ENC               0x41AEu     /* VOC_ENC (0x07001008) in 0xB000003F */
 #define QCOM_TUTU_IID_VOC_DEC               0x41B3u     /* VOC_DEC (0x07001009) in 0xB0000040 */
-#define QCOM_TUTU_IID_RX_MFC_HANDSET        0x465Bu     /* MFC (0x07001015) in 0xB0000045 */
-#define QCOM_TUTU_IID_RX_MFC_SPEAKER        0x448Du     /* MFC (0x07001015) in 0xB0000043 */
+#define QCOM_TUTU_IID_RX_MFC_HANDSET        0x465Bu     /* PER_STREAM_PER_DEVICE_MFC (0x07001015) in 0xB0000045 */
+#define QCOM_TUTU_IID_RX_MFC_SPEAKER        0x448Du     /* PER_STREAM_PER_DEVICE_MFC (0x07001015) in 0xB0000043 */
+#define QCOM_TUTU_IID_RX_DEV_MFC_HANDSET    0x4411u     /* TAG_DEVICE_PP_MFC (0x07001015) in 0xB00001D9 */
+#define QCOM_TUTU_IID_RX_DEV_MFC_SPEAKER    0x41C5u     /* TAG_DEVICE_PP_MFC (0x07001015) in 0xB0000042 */
 #define QCOM_TUTU_IID_TDM_SINK_HANDSET      0x4120u     /* PCM_TDM_SINK (0x0700100E) in 0xB000016A */
 #define QCOM_TUTU_IID_TDM_SINK_SPEAKER      0x4433u     /* PCM_TDM_SINK (0x0700100E) in 0xB0000002 */
 
@@ -351,6 +354,10 @@ uint32_t qcom_ar_build_tdm_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_por
                                     uint32_t token, uint32_t sink_iid, uint32_t slot_mask);
 uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
                                           uint32_t token, uint32_t src_iid, uint32_t channel_mask);
+uint32_t qcom_ar_build_mfc_output_fmt_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                          uint32_t token, uint32_t mfc_iid,
+                                          uint32_t sample_rate, uint32_t bit_width,
+                                          uint32_t channels);
 
 /* Runtime lifecycle & configuration */
 int qcom_fuxi_audio_rt_init(QcomFuxiAudioRt *rt, QcomCs35l41Controller *amps,

@@ -521,6 +521,7 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 5u, kTestRxHandsetSgs));
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 5u, kTestRxHandsetSgs));
     bool saw_vsid = false, saw_tx_ch = false, saw_cal_keys = false, saw_tdm_cfg = false;
+    bool saw_mfc_stream = false, saw_mfc_dev = false;
     for (unsigned i = 0u; i < tr.count; ++i) {
         if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG && tr.pkts[i].iid == QCOM_AR_VCPM_IID) {
             if (tr.pkts[i].pid == QCOM_VCPM_PID_VSID) {
@@ -530,9 +531,16 @@ static void test_normal_pcm_and_voice_vcpm(void) {
                 assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 1u);
                 saw_tx_ch = true;
             } else if (tr.pkts[i].pid == QCOM_VCPM_PID_CAL_KEYS) {
-                assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 6u);
+                assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 3u);
                 saw_cal_keys = true;
             }
+        } else if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG &&
+                   tr.pkts[i].pid == QCOM_AR_PID_MFC_OUTPUT_MEDIA_FMT) {
+            assert(tr.pkts[i].arg0 == 48000u);
+            assert(tr.pkts[i].arg1 == (24u | (1u << 16)));
+            assert(tr.pkts[i].arg2 == 3u); /* PCM_CHANNEL_C */
+            if (tr.pkts[i].iid == QCOM_TUTU_IID_RX_MFC_HANDSET) saw_mfc_stream = true;
+            if (tr.pkts[i].iid == QCOM_TUTU_IID_RX_DEV_MFC_HANDSET) saw_mfc_dev = true;
         } else if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG &&
                    tr.pkts[i].iid == QCOM_TUTU_IID_TDM_SINK_HANDSET &&
                    tr.pkts[i].pid == QCOM_AR_PID_PCM_TDM_INTF_CFG) {
@@ -544,7 +552,7 @@ static void test_normal_pcm_and_voice_vcpm(void) {
             saw_tdm_cfg = true;
         }
     }
-    assert(saw_vsid && saw_tx_ch && saw_cal_keys && saw_tdm_cfg);
+    assert(saw_vsid && saw_tx_ch && saw_cal_keys && saw_tdm_cfg && saw_mfc_stream && saw_mfc_dev);
 
     /* 5. DUPLEX on SIM 1 (handset) -> RX + TX running, WCD9385 AMIC1 auto-enabled even with EP_MIC=0 */
     tr.count = 0u;
@@ -593,10 +601,18 @@ static void test_normal_pcm_and_voice_vcpm(void) {
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_PREPARE, 3u, kTestTxSpeakerSgs));
     assert(mock_saw_sg_list(&tr, QCOM_AR_OP_GRAPH_START, 3u, kTestTxSpeakerSgs));
     bool saw_tx_ch2 = false, saw_tdm_spk = false, saw_dma_2ch = false;
+    bool saw_mfc_stream_spk = false, saw_mfc_dev_spk = false;
     for (unsigned i = 0u; i < tr.count; ++i) {
         if (tr.pkts[i].pid == QCOM_VCPM_PID_VOICE_TX_CH) {
             assert(tr.pkts[i].arg0 == QCOM_VOICE_VSID_SIM1 && tr.pkts[i].arg1 == 2u);
             saw_tx_ch2 = true;
+        } else if (tr.pkts[i].opcode == QCOM_AR_OP_SET_CFG &&
+                   tr.pkts[i].pid == QCOM_AR_PID_MFC_OUTPUT_MEDIA_FMT) {
+            assert(tr.pkts[i].arg0 == 48000u);
+            assert(tr.pkts[i].arg1 == (24u | (2u << 16)));
+            assert(tr.pkts[i].arg2 == (1u | (2u << 16))); /* PCM_CHANNEL_L, R */
+            if (tr.pkts[i].iid == QCOM_TUTU_IID_RX_MFC_SPEAKER) saw_mfc_stream_spk = true;
+            if (tr.pkts[i].iid == QCOM_TUTU_IID_RX_DEV_MFC_SPEAKER) saw_mfc_dev_spk = true;
         } else if (tr.pkts[i].pid == QCOM_AR_PID_PCM_TDM_INTF_CFG) {
             assert(tr.pkts[i].arg3 == QCOM_TUTU_TDM_SLOT_MASK_SPEAKER);
             saw_tdm_spk = true;
@@ -605,7 +621,7 @@ static void test_normal_pcm_and_voice_vcpm(void) {
             saw_dma_2ch = true;
         }
     }
-    assert(saw_tx_ch2 && saw_tdm_spk && saw_dma_2ch);
+    assert(saw_tx_ch2 && saw_tdm_spk && saw_dma_2ch && saw_mfc_stream_spk && saw_mfc_dev_spk);
 
     /* Switch back live to handset */
     tr.count = 0u;

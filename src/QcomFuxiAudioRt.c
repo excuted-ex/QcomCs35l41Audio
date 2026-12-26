@@ -184,22 +184,17 @@ uint32_t qcom_ar_build_vcpm_cal_keys_cfg(uint8_t *out, uint32_t cap, uint32_t sr
                                          uint32_t token, uint32_t vsid, uint32_t volume_level) {
     GprWriter w;
     w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
-    /* 16-byte param hdr + 56-byte body ({vsid, 6, 6 * {cal_key_id, value}}) = 72 bytes */
-    w_apm_cmd_hdr(&w, 72u);
-    w_apm_param_hdr(&w, QCOM_AR_VCPM_IID, QCOM_VCPM_PID_CAL_KEYS, 56u);
+    /* Match PAL SessionAlsaVoice::payloadCalKeys: only the three AP-side calibration keys
+     * (vocoder class / sampling rate / network come from the modem side). */
+    w_apm_cmd_hdr(&w, 48u);
+    w_apm_param_hdr(&w, QCOM_AR_VCPM_IID, QCOM_VCPM_PID_CAL_KEYS, 32u);
     w_put32(&w, vsid);
-    w_put32(&w, 6u);
-    w_put32(&w, QCOM_VCPM_CAL_KEY_VOCODER_CLASS);
-    w_put32(&w, QCOM_VCPM_VAL_VOCODER_EVS);
-    w_put32(&w, QCOM_VCPM_CAL_KEY_SAMPLING_RATE);
-    w_put32(&w, QCOM_VCPM_VAL_SR_SWB);
+    w_put32(&w, 3u);
     w_put32(&w, QCOM_VCPM_CAL_KEY_VOLUME_LEVEL);
     w_put32(&w, volume_level > 5u ? 5u : volume_level);
-    w_put32(&w, QCOM_VCPM_CAL_KEY_BWE);
-    w_put32(&w, 0u);
-    w_put32(&w, QCOM_VCPM_CAL_KEY_NETWORK);
-    w_put32(&w, QCOM_VCPM_VAL_IP_NETWORK_LTE);
     w_put32(&w, QCOM_VCPM_CAL_KEY_VOL_BOOST);
+    w_put32(&w, 0u);
+    w_put32(&w, QCOM_VCPM_CAL_KEY_BWE);
     w_put32(&w, 0u);
     return w_finish(&w);
 }
@@ -233,6 +228,25 @@ uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t s
     w_put32(&w, QCOM_TUTU_CODEC_DMA_TX3);
     w_put32(&w, channel_mask ? channel_mask : QCOM_TUTU_CODEC_DMA_MASK_1CH);
     w_put32(&w, 0u); /* 8-byte alignment pad */
+    return w_finish(&w);
+}
+
+uint32_t qcom_ar_build_mfc_output_fmt_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                          uint32_t token, uint32_t mfc_iid,
+                                          uint32_t sample_rate, uint32_t bit_width,
+                                          uint32_t channels) {
+    GprWriter w;
+    const uint32_t ch = channels >= 2u ? 2u : 1u;
+    const uint32_t body = 8u + 2u * ch; /* struct param_id_mfc_output_media_fmt_t + channel map */
+    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
+    /* APM cmd payload = 16-byte param hdr + 8-byte aligned body (10/12 bytes -> 16 bytes). */
+    w_apm_cmd_hdr(&w, 16u + 16u);
+    w_apm_param_hdr(&w, mfc_iid, QCOM_AR_PID_MFC_OUTPUT_MEDIA_FMT, body);
+    w_put32(&w, sample_rate);
+    w_put32(&w, (bit_width & 0xFFFFu) | ((ch & 0xFFFFu) << 16));
+    /* PCM_CHANNEL_L=1, PCM_CHANNEL_R=2, PCM_CHANNEL_C=3 (media_fmt_api_basic.h). */
+    w_put32(&w, ch == 2u ? (1u | (2u << 16)) : 3u);
+    w_put32(&w, 0u); /* zero-pad channel map / payload to 8-byte alignment */
     return w_finish(&w);
 }
 
@@ -387,6 +401,18 @@ static int send_codec_dma_intf_cfg(QcomFuxiAudioRt *rt, uint32_t src_iid, uint32
     return send_pkt(rt, pkt, len);
 }
 
+/* Stock PAL voice start (ConfigSessionAlsaVoice voicePluginConfigSetConfigStart ->
+ * build_rx_mfc_payload) programs the RX MFCs' output media format (48 kHz / 24-bit /
+ * 1ch handset or 2ch speakerphone) for both the PER_STREAM_PER_DEVICE_MFC and the
+ * TAG_DEVICE_PP_MFC modules; the ACDB default calibration leaves them unconfigured. */
+static int send_mfc_output_fmt(QcomFuxiAudioRt *rt, uint32_t mfc_iid, uint32_t channels) {
+    uint8_t pkt[96];
+    const uint32_t len = qcom_ar_build_mfc_output_fmt_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
+                                                          ++rt->gpr_token, mfc_iid, 48000u, 24u,
+                                                          channels);
+    return send_pkt(rt, pkt, len);
+}
+
 static int set_mic_hw(QcomFuxiAudioRt *rt, bool enable, uint32_t mask) {
     const uint32_t target_mask = enable ? (mask ? mask : QCOM_FUXI_MIC_MASK_AMIC1) : 0u;
     if (rt->mic_hw_enabled == enable && rt->active_mic_mask == target_mask) {
@@ -456,6 +482,22 @@ static uint32_t tx_src_iid_for_voice_route(QcomVoiceRoute r) {
     return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
                ? QCOM_TUTU_IID_MIC_DMA_SPEAKER
                : QCOM_TUTU_IID_MIC_DMA_HANDSET;
+}
+
+static uint32_t rx_stream_mfc_iid_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_IID_RX_MFC_SPEAKER
+               : QCOM_TUTU_IID_RX_MFC_HANDSET;
+}
+
+static uint32_t rx_dev_mfc_iid_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
+               ? QCOM_TUTU_IID_RX_DEV_MFC_SPEAKER
+               : QCOM_TUTU_IID_RX_DEV_MFC_HANDSET;
+}
+
+static uint32_t rx_output_channels_for_voice_route(QcomVoiceRoute r) {
+    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE ? 2u : 1u;
 }
 
 static int ensure_amp_dai_mode(QcomFuxiAudioRt *rt, QcomCs35l41DaiMode mode) {
@@ -1037,6 +1079,14 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         VOICE_PHASE_FAIL(rc);
         rc = send_vcpm_tx_channels(rt, vsid, tx_channels_for_voice_route(route));
         VOICE_PHASE_FAIL(rc);
+        /* PAL build_rx_mfc_payload: set output media format on both RX MFCs of this graph. */
+        if (rx_new) {
+            const uint32_t out_ch = rx_output_channels_for_voice_route(route);
+            rc = send_mfc_output_fmt(rt, rx_stream_mfc_iid_for_voice_route(rx_route), out_ch);
+            VOICE_PHASE_FAIL(rc);
+            rc = send_mfc_output_fmt(rt, rx_dev_mfc_iid_for_voice_route(rx_route), out_ch);
+            VOICE_PHASE_FAIL(rc);
+        }
         rc = send_vcpm_cal_keys(rt, vsid, 3u /* default voice volume level */);
         VOICE_PHASE_FAIL(rc);
         if (use_tdm) {
