@@ -226,7 +226,25 @@ uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t s
     w_apm_param_hdr(&w, src_iid, QCOM_AR_PID_CODEC_DMA_INTF_CFG, 12u);
     w_put32(&w, QCOM_TUTU_LPAIF_RXTX);
     w_put32(&w, QCOM_TUTU_CODEC_DMA_TX3);
-    w_put32(&w, channel_mask ? channel_mask : QCOM_TUTU_CODEC_DMA_MASK_1CH);
+    w_put32(&w, channel_mask ? channel_mask : QCOM_TUTU_CODEC_DMA_MASK_VOICE);
+    w_put32(&w, 0u); /* 8-byte alignment pad */
+    return w_finish(&w);
+}
+
+uint32_t qcom_ar_build_hw_ep_mf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                    uint32_t token, uint32_t hw_ep_iid,
+                                    uint32_t sample_rate, uint32_t bit_width,
+                                    uint32_t channels, uint32_t data_format) {
+    GprWriter w;
+    w_begin(&w, out, cap, src_port, QCOM_AR_APM_IID, token, QCOM_AR_OP_SET_CFG);
+    /* APM cmd payload = 16-byte param hdr + 12-byte param_id_hw_ep_mf_t + 4-byte 8B pad = 32 bytes.
+     * Stock GSL/PAL re-programs HW_EP_MF_CFG per call/route (the ACDB non-persist cal value is only
+     * the pre-call default and disagrees with the route's real layout: RX TDM 1ch vs 2ch, TX 2ch vs 1ch). */
+    w_apm_cmd_hdr(&w, 32u);
+    w_apm_param_hdr(&w, hw_ep_iid, QCOM_AR_PID_HW_EP_MF, 12u);
+    w_put32(&w, sample_rate);
+    w_put32(&w, (bit_width & 0xFFFFu) | ((channels & 0xFFFFu) << 16));
+    w_put32(&w, data_format);
     w_put32(&w, 0u); /* 8-byte alignment pad */
     return w_finish(&w);
 }
@@ -401,6 +419,15 @@ static int send_codec_dma_intf_cfg(QcomFuxiAudioRt *rt, uint32_t src_iid, uint32
     return send_pkt(rt, pkt, len);
 }
 
+static int send_hw_ep_mf_cfg(QcomFuxiAudioRt *rt, uint32_t hw_ep_iid, uint32_t sample_rate,
+                             uint32_t bit_width, uint32_t channels, uint32_t data_format) {
+    uint8_t pkt[128];
+    const uint32_t len = qcom_ar_build_hw_ep_mf_cfg(pkt, sizeof(pkt), rt->gpr_src_port,
+                                                    ++rt->gpr_token, hw_ep_iid, sample_rate,
+                                                    bit_width, channels, data_format);
+    return send_pkt(rt, pkt, len);
+}
+
 /* Stock PAL voice start (ConfigSessionAlsaVoice voicePluginConfigSetConfigStart ->
  * build_rx_mfc_payload) programs the RX MFCs' output media format (48 kHz / 24-bit /
  * 1ch handset or 2ch speakerphone) for both the PER_STREAM_PER_DEVICE_MFC and the
@@ -439,13 +466,16 @@ static QcomCs35l41Route cs35_route_for_voice(QcomVoiceRoute r) {
 }
 
 static uint32_t mic_mask_for_voice_route(QcomVoiceRoute r) {
-    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
-               ? QCOM_FUXI_MIC_MASK_ENDFIRE
-               : QCOM_FUXI_MIC_MASK_AMIC1;
+    /* Live XML VOICE_CALL uses dual-mic endfire capture on both routes
+     * (handset-dmic-endfire / speaker-dmic-endfire, 2ch 16-bit). */
+    (void)r;
+    return QCOM_FUXI_MIC_MASK_ENDFIRE;
 }
 
 static uint32_t tx_channels_for_voice_route(QcomVoiceRoute r) {
-    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE ? 2u : 1u;
+    /* Stock PAL always programs 2 TX channels (VCPM TX_DEV_PP_CHANNEL_INFO=2). */
+    (void)r;
+    return QCOM_TUTU_VOICE_MIC_CHANNELS;
 }
 
 static uint32_t tdm_slot_mask_for_voice_route(QcomVoiceRoute r) {
@@ -455,9 +485,9 @@ static uint32_t tdm_slot_mask_for_voice_route(QcomVoiceRoute r) {
 }
 
 static uint32_t codec_dma_mask_for_voice_route(QcomVoiceRoute r) {
-    return r == QCOM_VOICE_ROUTE_SPEAKERPHONE
-               ? QCOM_TUTU_CODEC_DMA_MASK_2CH
-               : QCOM_TUTU_CODEC_DMA_MASK_1CH;
+    /* Stock PAL programs CODEC_DMA active_channels_mask=0x0A on both handset and speaker. */
+    (void)r;
+    return QCOM_TUTU_CODEC_DMA_MASK_VOICE;
 }
 
 static uint32_t rx_dev_sg_for_voice_route(QcomVoiceRoute r) {
@@ -1079,12 +1109,18 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
         VOICE_PHASE_FAIL(rc);
         rc = send_vcpm_tx_channels(rt, vsid, tx_channels_for_voice_route(route));
         VOICE_PHASE_FAIL(rc);
-        /* PAL build_rx_mfc_payload: set output media format on both RX MFCs of this graph. */
+        /* PAL build_rx_mfc_payload: set output media format on both RX MFCs of this graph,
+         * then the HW endpoint media format (stock GSL: 48 kHz/24-bit/1ch handset TDM sink,
+         * 2ch speaker TDM sink; the ACDB non-persist cal value is only a stale default). */
         if (rx_new) {
             const uint32_t out_ch = rx_output_channels_for_voice_route(route);
             rc = send_mfc_output_fmt(rt, rx_stream_mfc_iid_for_voice_route(rx_route), out_ch);
             VOICE_PHASE_FAIL(rc);
             rc = send_mfc_output_fmt(rt, rx_dev_mfc_iid_for_voice_route(rx_route), out_ch);
+            VOICE_PHASE_FAIL(rc);
+            rc = send_hw_ep_mf_cfg(rt, rt->voice_rx_sink_iid, QCOM_TUTU_VOICE_RX_RATE,
+                                   QCOM_TUTU_VOICE_RX_BITS, out_ch,
+                                   QCOM_TUTU_HW_EP_FMT_FIXED_POINT);
             VOICE_PHASE_FAIL(rc);
         }
         rc = send_vcpm_cal_keys(rt, vsid, 3u /* default voice volume level */);
@@ -1094,6 +1130,11 @@ int qcom_fuxi_audio_voice_set_phase(QcomFuxiAudioRt *rt, QcomVoicePhase phase,
             VOICE_PHASE_FAIL(rc);
         }
         if (want_tx) {
+            /* Stock voice TX: CODEC_DMA HW endpoint 48 kHz/16-bit/2ch (dual-mic endfire). */
+            rc = send_hw_ep_mf_cfg(rt, rt->voice_tx_src_iid, QCOM_TUTU_VOICE_TX_RATE,
+                                   QCOM_TUTU_VOICE_TX_BITS, QCOM_TUTU_VOICE_MIC_CHANNELS,
+                                   QCOM_TUTU_HW_EP_FMT_FIXED_POINT);
+            VOICE_PHASE_FAIL(rc);
             rc = send_codec_dma_intf_cfg(rt, rt->voice_tx_src_iid,
                                          codec_dma_mask_for_voice_route(route));
             VOICE_PHASE_FAIL(rc);

@@ -103,8 +103,13 @@ extern "C" {
 #define QCOM_TUTU_TDM_CTRL_DATA_OE          1u
 #define QCOM_TUTU_TDM_SYNC_DATA_DELAY       1u          /* 1-bit DSP_A delay */
 #define QCOM_TUTU_CODEC_DMA_TX3             4u          /* CODEC_DMA-LPAIF_RXTX-TX-3 */
-#define QCOM_TUTU_CODEC_DMA_MASK_1CH        0x00000004u /* stock ACDB 1-ch DEC2 (AMIC1) */
-#define QCOM_TUTU_CODEC_DMA_MASK_2CH        0x00000006u /* stock ACDB 2-ch voice mic */
+#define QCOM_TUTU_VOICE_MIC_CHANNELS        2u          /* live XML VOICE_CALL dual-mic (handset/speaker-dmic-endfire, 16-bit) */
+#define QCOM_TUTU_CODEC_DMA_MASK_VOICE      0x0000000Au /* live stock PAL voice call active_channels_mask (2-ch endfire) */
+#define QCOM_TUTU_HW_EP_FMT_FIXED_POINT     1u          /* DATA_FORMAT_FIXED_POINT */
+#define QCOM_TUTU_VOICE_RX_RATE             48000u
+#define QCOM_TUTU_VOICE_RX_BITS             24u
+#define QCOM_TUTU_VOICE_TX_RATE             48000u
+#define QCOM_TUTU_VOICE_TX_BITS             16u
 
 /* Xiaomi 13 (Tutu) verified ACDB AudioReach voice topology IDs (from Tutu_acdb_cal.acdb)
  * Handset (PAL_DEVICE_OUT_HANDSET 0xA2000004 / PAL_DEVICE_IN_HANDSET_MIC 0xA3000004) */
@@ -354,6 +359,10 @@ uint32_t qcom_ar_build_tdm_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_por
                                     uint32_t token, uint32_t sink_iid, uint32_t slot_mask);
 uint32_t qcom_ar_build_codec_dma_intf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
                                           uint32_t token, uint32_t src_iid, uint32_t channel_mask);
+uint32_t qcom_ar_build_hw_ep_mf_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
+                                    uint32_t token, uint32_t hw_ep_iid,
+                                    uint32_t sample_rate, uint32_t bit_width,
+                                    uint32_t channels, uint32_t data_format);
 uint32_t qcom_ar_build_mfc_output_fmt_cfg(uint8_t *out, uint32_t cap, uint32_t src_port,
                                           uint32_t token, uint32_t mfc_iid,
                                           uint32_t sample_rate, uint32_t bit_width,
